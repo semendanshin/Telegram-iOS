@@ -65,17 +65,27 @@ private enum ExternalShareItemsState {
     case done([ExternalShareItem])
 }
 
+private enum ExternalShareAuthor {
+    case peerId(PeerId)
+    case displayName(String)
+}
+
 private struct CollectableExternalShareItem {
     let url: String?
     let text: String
-    let author: PeerId?
+    let author: ExternalShareAuthor?
     let timestamp: Int32?
     let mediaReference: AnyMediaReference?
 }
 
 private func collectExternalShareItems(strings: PresentationStrings, dateTimeFormat: PresentationDateTimeFormat, nameOrder: PresentationPersonNameOrder, engine: TelegramEngine, postbox: Postbox, collectableItems: [CollectableExternalShareItem], takeOne: Bool = true) -> Signal<ExternalShareItemsState, NoError> {
     var signals: [Signal<ExternalShareItemStatus, NoError>] = []
-    let authorsPeerIds = collectableItems.compactMap { $0.author }
+    let authorsPeerIds = collectableItems.compactMap { item -> PeerId? in
+        if case let .peerId(peerId)? = item.author {
+            return peerId
+        }
+        return nil
+    }
     let authorsPromise = Promise<[PeerId: String]>()
     
     let peerTitles = engine.data.get(EngineDataMap(
@@ -211,13 +221,16 @@ private func collectExternalShareItems(strings: PresentationStrings, dateTimeFor
         if !item.text.isEmpty {
             if signals.isEmpty || !takeOne {
                 let author: Signal<String?, NoError>
-                if let peerId = item.author {
+                switch item.author {
+                case let .displayName(displayName)?:
+                    author = .single(displayName)
+                case let .peerId(peerId)?:
                     author = authorsPromise.get()
                     |> take(1)
                     |> map { authors in
                         return authors[peerId]
                     }
-                } else {
+                case nil:
                     author = .single(nil)
                 }
                 signals.append(author
@@ -1013,15 +1026,27 @@ public final class ShareController: ViewController {
                                 }
                             }
                             let accountPeerId = strongSelf.currentContext.accountPeerId
-                            let authorPeerId: PeerId?
-                            if let author = message.effectiveAuthor {
-                                authorPeerId = author.id
+                            let author: ExternalShareAuthor?
+                            if let forwardInfo = message.forwardInfo, !forwardInfo.flags.contains(.isImported) {
+                                if let forwardAuthor = forwardInfo.author {
+                                    let name = EnginePeer(forwardAuthor).displayTitle(strings: strongSelf.presentationData.strings, displayOrder: strongSelf.presentationData.nameDisplayOrder)
+                                    author = .displayName(name)
+                                } else if let signature = forwardInfo.authorSignature, !signature.isEmpty {
+                                    author = .displayName(signature)
+                                } else if let source = forwardInfo.source {
+                                    let name = EnginePeer(source).displayTitle(strings: strongSelf.presentationData.strings, displayOrder: strongSelf.presentationData.nameDisplayOrder)
+                                    author = .displayName(name)
+                                } else {
+                                    author = nil
+                                }
+                            } else if let effectiveAuthor = message.effectiveAuthor {
+                                author = .peerId(effectiveAuthor.id)
                             } else if message.effectivelyIncoming(accountPeerId) {
-                                authorPeerId = message.id.peerId
+                                author = .peerId(message.id.peerId)
                             } else {
-                                authorPeerId = accountPeerId
+                                author = .peerId(accountPeerId)
                             }
-                            
+
                             var restrictedText: String?
                             for attribute in message.attributes {
                                 if let attribute = attribute as? RestrictedContentMessageAttribute {
@@ -1030,9 +1055,9 @@ public final class ShareController: ViewController {
                             }
                             
                             if let restrictedText = restrictedText {
-                                collectableItems.append(CollectableExternalShareItem(url: url, text: restrictedText, author: authorPeerId, timestamp: message.timestamp, mediaReference: nil))
+                                collectableItems.append(CollectableExternalShareItem(url: url, text: restrictedText, author: author, timestamp: message.timestamp, mediaReference: nil))
                             } else {
-                                collectableItems.append(CollectableExternalShareItem(url: url, text: message.text, author: authorPeerId, timestamp: message.timestamp, mediaReference: selectedMedia.flatMap({ AnyMediaReference.message(message: MessageReference(message), media: $0) })))
+                                collectableItems.append(CollectableExternalShareItem(url: url, text: message.text, author: author, timestamp: message.timestamp, mediaReference: selectedMedia.flatMap({ AnyMediaReference.message(message: MessageReference(message), media: $0) })))
                             }
                         }
                     case .fromExternal:
